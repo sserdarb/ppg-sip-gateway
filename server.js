@@ -117,6 +117,9 @@ if (rtpengine) {
 // ── AI voice concierge: answers calls to AI_EXT locally (no PBX forward) ─────
 const { AiCall, AI_EXT, AI_RTP_PORT, PUBLIC_IP: AI_PUBLIC } = require('./ai-agent')
 const { providerStatus } = require('./providers')
+const { decideInbound, routingConfig } = require('./routing')
+const ROUTING = routingConfig()
+console.log(`[routing] redirect=${ROUTING.redirect ? 'on' : 'off'} pbx=${ROUTING.pbxHost} queues=${Object.keys(ROUTING.queueExt).join(',') || '-'}`)
 // Call-ID → { call, toTag, answerSdp }. toTag + answerSdp are kept so a
 // session-timer refresh (in-dialog re-INVITE/UPDATE) can be answered in-dialog.
 const aiDialogs = new Map()
@@ -660,16 +663,18 @@ async function handleInboundInvite(sip, rinfo) {
 
   console.log(`[inbound] DID ${did} → route=${route.kind} reason=${reason}`)
 
-  if (route.kind === 'ai') {
+  // PPG decided where the call goes; routing.js turns that into the answer the
+  // gateway can actually give (AI / 603 reject / 302 redirect / 480). See routing.js.
+  const decision = decideInbound(route, ROUTING)
+  if (decision.type === 'ai') {
     await handleInboundAi(sip, rinfo, callId, fromTag, trunk, routeInfo?.ai, routeInfo?.hotelId, caller)
-  } else if (route.kind === 'external' && route.externalNumber) {
-    // Forward to external number via PBX re-INVITE (future)
-    console.log(`[inbound] external forward to ${route.externalNumber} — not yet implemented`)
-    udp.send(Buffer.from(buildUdpResponse(sip, 503, 'Not Implemented')), rinfo.port, rinfo.address)
-  } else {
-    // queue/agent/ivr/voicemail: ring connected WS softphone
-    await handleInboundSoftphone(sip, rinfo, callId, fromTag, trunk, route)
+    return
   }
+  console.log(`[inbound] ${callId} → ${decision.code} ${decision.reason} (${decision.note})`)
+  udp.send(Buffer.from(buildUdpResponse(sip, decision.code, decision.reason, {
+    toTag: crypto.randomBytes(6).toString('hex'),
+    extra: decision.contact ? [`Contact: ${decision.contact}`] : [],
+  })), rinfo.port, rinfo.address)
 }
 
 // Post-call lead capture: send the transcript + meta to PPG, which extracts the
@@ -925,23 +930,6 @@ function handleInboundAiDialog(sip, rinfo, callId) {
   if (/^(OPTIONS|INFO|NOTIFY)\s/i.test(firstLine)) {
     udp.send(Buffer.from(buildUdpResponse(sip, 200, 'OK', { toTag: dialog?.toTag })), rinfo.port, rinfo.address)
   }
-}
-
-async function handleInboundSoftphone(sip, rinfo, callId, fromTag, trunk, route) {
-  // Find a connected WebSocket agent to ring.
-  // For now: ring first connected WS client; full queue/priority routing is Phase 2.
-  const openClients = [...wss.clients].filter(ws => ws.readyState === 1 /* OPEN */)
-  if (openClients.length === 0) {
-    console.log(`[inbound:softphone] no agents online for ${callId} (DID ${trunk?.number})`)
-    udp.send(Buffer.from(buildUdpResponse(sip, 480, 'Temporarily Unavailable')), rinfo.port, rinfo.address)
-    return
-  }
-
-  // TODO: Phase 2 — re-INVITE PBX SDP via rtpengine, forward to WS softphone,
-  // bridge responses back. For now send 480 to inform PBX no agent answered.
-  // Agent can see the call on the wallboard and call back via the softphone.
-  console.log(`[inbound:softphone] ${openClients.length} agent(s) online but WS-ring not yet implemented for ${callId}`)
-  udp.send(Buffer.from(buildUdpResponse(sip, 480, 'Temporarily Unavailable')), rinfo.port, rinfo.address)
 }
 
 // ── SIP utility helpers ─────────────────────────────────────────────────────
