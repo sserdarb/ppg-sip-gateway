@@ -16,6 +16,7 @@ const os = require('os')
 const { ulawByteToPcm } = require('./audio')
 const { transcribe, synthesize, chatStream, buildVocabulary, providerStatus, googleTtsReady } = require('./providers')
 const { sanitizeForSpeech } = require('./speech')
+const { createVad } = require('./vad')
 const { classifyIntent, intentDirective } = require('./intent-router')
 const { buildAvailabilitySpeech } = require('./availability-speech')
 
@@ -465,6 +466,7 @@ class AiCall {
     this.inSpeech   = false
     this.speechMs   = 0
     this.silenceMs  = 0
+    this.vad        = createVad(undefined, { rms: VAD_RMS })
     this.busy       = false
     this.closed     = false
     // STT language: unpinned until the same code comes back twice (see
@@ -836,7 +838,7 @@ class AiCall {
     this.bargeMs = 0
 
     // ── AI silent: normal capture VAD ──
-    const voiced = rms > VAD_RMS
+    const voiced = this.vad.voiced(rms)
     if (voiced) {
       this.inSpeech = true
       this.silenceMs = 0
