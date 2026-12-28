@@ -14,6 +14,7 @@ const dgram = require('dgram')
 const os = require('os')
 
 const { ulawByteToPcm } = require('./audio')
+const { bilgiDizini, bilgiSec, bilgiBlogu, motorDenetle } = require('./egitim')
 const { transcribe, synthesize, chatStream, buildVocabulary, providerStatus, googleTtsReady } = require('./providers')
 const { sanitizeForSpeech } = require('./speech')
 const { classifyIntent, intentDirective } = require('./intent-router')
@@ -380,12 +381,14 @@ class AiCall {
    * @param {object}  [opts.hotelInfo]            — { name, city, country, stars, concept, website, amenities[], kb[] }
    * @param {string[]}[opts.sttVocabulary]        — hotel jargon/proper nouns for the recogniser
    * @param {object}  [opts.fewShot]              — { <INTENT>: [{user,assistant}], default: [...] }
+   * @param {object}  [opts.motor]                — { beyin, kulak, ses } PPG'de seçilen motor
+   * @param {object}  [opts.egitim]               — { surum, kurallar, bilgi: [{soru,yanit}] } yayımlanan paket
    * @param {Function}[opts.onTool]               — async (toolCall) => result  (availability lookups)
    */
   constructor({
     remoteIp, remotePort, onBye, greetingOverride, agentName, defaultAgentName,
     voiceProfiles, defaultVoiceProfileId,
-    priceContext, hotelInfo, sttVocabulary, fewShot, hotelId, callId, caller, onEnd, onAction, onTool,
+    priceContext, hotelInfo, sttVocabulary, fewShot, motor, egitim, hotelId, callId, caller, onEnd, onAction, onTool,
   } = {}) {
     this.remoteIp   = remoteIp
     this.remotePort = remotePort
@@ -441,6 +444,13 @@ class AiCall {
     // keywords / Whisper prompt biasing) so "Swim-up", "UAI" and room names
     // stop coming back as nonsense.
     this.sttVocabulary = buildVocabulary(sttVocabulary)
+
+    // Otelin PPG'de seçtiği motor ve yayımladığı, onaylı bilgi paketi.
+    this.motor = motorDenetle(motor)
+    this._bilgi = bilgiDizini(egitim && egitim.bilgi)
+    this._bilgiBlock = ''
+    this._kuralBlock = egitim && typeof egitim.kurallar === 'string' && egitim.kurallar.trim()
+      ? `\n\nOTELİN KURALLARI:\n${egitim.kurallar.trim().slice(0, 1200)}` : ''
 
     // Router state
     this.intent = null            // last classified intent
@@ -646,8 +656,17 @@ class AiCall {
       ? (this._fewShot[this.intent] || this._fewShot.default || null)
       : null
 
-    return basePrompt + this._priceBlock + this._hotelBlock + playbookBlock +
+    return basePrompt + this._priceBlock + this._hotelBlock + this._kuralBlock + this._bilgiBlock + playbookBlock +
       buildFewShotBlock(pack) + intentDirective(this.intent ? { intent: this.intent } : null) + actionBlock
+  }
+
+  /** Misafirin son sözüne uyan onaylı kayıtları isteme koyar; uyan yoksa blok boşalır. */
+  bilgiGuncelle(soz) {
+    const blok = bilgiBlogu(bilgiSec(this._bilgi, soz))
+    if (blok === this._bilgiBlock) return
+    this._bilgiBlock = blok
+    this.systemPrompt = this.buildSystemPrompt()
+    if (this.history[0] && this.history[0].role === 'system') this.history[0].content = this.systemPrompt
   }
 
   /** Swap in the intent-specific prompt when the router's verdict changes. */
@@ -675,7 +694,7 @@ class AiCall {
     if (!cache) { cache = new Map(); this.fillerCache.set(voice, cache) }
     for (const text of list) {
       if (cache.has(text)) continue
-      try { cache.set(text, await synthesize(text, this.currentProfile)) } catch (e) { LOG('filler prewarm err', e.message) }
+      try { cache.set(text, await synthesize(text, this.currentProfile, this.motor)) } catch (e) { LOG('filler prewarm err', e.message) }
     }
   }
 
@@ -867,6 +886,7 @@ class AiCall {
       const { text, language, provider } = await transcribe(audio, {
         language: this._langPin || undefined,
         vocabulary: this.sttVocabulary,
+        motor: this.motor,
       })
       LOG('STT:', JSON.stringify(text), 'lang:', language, 'via:', provider)
       if (this.closed) { this.busy = false; return }
@@ -899,6 +919,7 @@ class AiCall {
       }
 
       this.history.push({ role: 'user', content: text })
+      this.bilgiGuncelle(text)
 
       // Layer 2: the live conversation. Stream the reply so TTS + playback of
       // sentence 1 begin while the model is still generating sentence 2.
@@ -1006,6 +1027,7 @@ class AiCall {
       if (clean && cap.take(clean)) this.say(clean)
     }
     const reply = await chatStream(this.history, capped, stop, {
+      motor: this.motor,
       tools: TOOL_SCHEMAS,
       onToolCall: (name, args) => {
         LOG('TOOL:', name, JSON.stringify(args))
@@ -1232,10 +1254,10 @@ class AiCall {
     const profile = this._voiceFor(text)
     this._pendingTts++
     // Start the network fetch RIGHT NOW — before the previous sentence finishes.
-    const fetchP = synthesize(text, profile).catch(async (e) => {
+    const fetchP = synthesize(text, profile, this.motor).catch(async (e) => {
       // Kadın persona sesi üretilemedi (Google hata verdi): sessiz kalmak yerine Emre devralır, cümle onunla yeniden denenir.
       if (PERSONA_RANDOM && profile.gender === 'female' && this._switchGender('male', 'tts hatası: ' + String(e.message).slice(0, 70))) {
-        try { return await synthesize(text, this.currentProfile) } catch (e2) { e = e2 }
+        try { return await synthesize(text, this.currentProfile, this.motor) } catch (e2) { e = e2 }
       }
       LOG('tts err', e.message)
       return null
