@@ -21,6 +21,8 @@
 
 const { ulawToWav, wavToUlaw, pcm16ToUlaw, resamplePcm16, ulawByteToPcm } = require('./audio')
 const { piperToPhone, rmsNormalize, int16ToFloat, floatToInt16 } = require('./tone')
+const { oneAl, BEYINLER, KULAKLAR, SESLER } = require('./egitim')
+const WebSocket = require('ws')
 const { spawn } = require('child_process')
 const fs = require('fs')
 const os = require('os')
@@ -170,7 +172,56 @@ async function whisperTranscribe(wav, { language }) {
   return { text: (j.text || '').trim(), language: toLangCode(j.language) || language || '' }
 }
 
+/**
+ * Soniox gerçek zamanlı uç (belge: soniox.com/docs → WebSocket API). Yakalanmış tek cümle bir
+ * seferde gönderilir, boş METİN karesi akışı bitirir, `finished` gelene kadar okunur.
+ * Otel terimleri `context.terms` ile verilir; dil kendiliğinden tanınır.
+ */
+const SONIOX_API_KEY = process.env.SONIOX_API_KEY || ''
+const SONIOX_MODEL = process.env.SONIOX_STT_MODEL || 'stt-rt-v6'
+const SONIOX_URL = process.env.SONIOX_URL || 'wss://stt-rt.soniox.com/transcribe-websocket'
+function sonioxTranscribe(wav, { language, vocabulary }) {
+  return new Promise((resolve, reject) => {
+    const ws = new WebSocket(SONIOX_URL, { headers: { Authorization: `Bearer ${SONIOX_API_KEY}` }, handshakeTimeout: 5000 })
+    let metin = '', bitti = false
+    const diller = new Map()
+    const son = (hata) => {
+      if (bitti) return
+      bitti = true
+      clearTimeout(sayac)
+      try { ws.close() } catch {}
+      if (hata) return reject(hata)
+      const dil = [...diller].sort((a, b) => b[1] - a[1])[0]
+      resolve({ text: metin.trim(), language: toLangCode(dil ? dil[0] : language) })
+    }
+    const sayac = setTimeout(() => son(new Error('soniox zaman aşımı')), 12000)
+    ws.on('open', () => {
+      ws.send(JSON.stringify({
+        model: SONIOX_MODEL, audio_format: 'auto', enable_language_identification: true,
+        ...(language ? { language_hints: [language] } : {}),
+        context: { terms: vocabulary.slice(0, 100) },
+      }))
+      for (let i = 0; i < wav.length; i += 16384) ws.send(wav.subarray(i, i + 16384), { binary: true })
+      ws.send('')
+    })
+    ws.on('message', (veri) => {
+      let j
+      try { j = JSON.parse(String(veri)) } catch { return }
+      if (j.error_code) return son(new Error(`soniox ${j.error_code}: ${String(j.error_message || '').slice(0, 90)}`))
+      for (const t of j.tokens || []) {
+        if (!t.is_final || !t.text || /^<.*>$/.test(t.text)) continue
+        metin += t.text
+        if (t.language) diller.set(t.language, (diller.get(t.language) || 0) + t.text.length)
+      }
+      if (j.finished) son()
+    })
+    ws.on('error', (e) => son(new Error(`soniox: ${e.message}`)))
+    ws.on('close', () => son(new Error('soniox bağlantısı erken kapandı')))
+  })
+}
+
 const STT_IMPL = {
+  soniox: { enabled: () => !!SONIOX_API_KEY, run: sonioxTranscribe },
   deepgram: { enabled: () => !!DEEPGRAM_API_KEY, run: deepgramTranscribe },
   groq: { enabled: () => !!GROQ_API_KEY, run: groqTranscribe },
   whisper: { enabled: () => !!WHISPER_URL, run: whisperTranscribe },
@@ -235,7 +286,7 @@ async function transcribe(ulawFrames, opts = {}) {
   const vocabulary = buildVocabulary(opts.vocabulary)
   const language = opts.language || ''
   let lastErr = null
-  for (const name of STT_ORDER) {
+  for (const name of oneAl(STT_ORDER, opts.motor?.kulak)) {
     const impl = STT_IMPL[name]
     if (!impl || !impl.enabled()) continue
     try {
@@ -631,12 +682,13 @@ const TTS_IMPL = {
  * @param {string} text
  * @param {object} profile  { id, lang, voice }  (a voice-profile entry)
  */
-async function synthesize(text, profile) {
-  const hazir = hazirCumle(text, profile)
+async function synthesize(text, profile, motor) {
+  // Otel başka bir ses seçtiyse önceden üretilmiş cümle çalınmaz: aynı çağrıda iki ayrı ses duyulurdu.
+  const hazir = motor?.ses ? null : hazirCumle(text, profile)
   if (hazir) return hazir
   const ctx = { profileId: profile.id, lang: profile.lang, voiceName: profile.voice, gender: profile.gender }
   let lastErr = null
-  for (const name of TTS_ORDER) {
+  for (const name of oneAl(TTS_ORDER, motor?.ses)) {
     const impl = TTS_IMPL[name]
     if (!impl || !impl.enabled()) continue
     try {
@@ -720,7 +772,12 @@ const OPENROUTER_MODEL = process.env.OPENROUTER_LLM_MODEL || 'meta-llama/llama-3
 // answer (groq x3 models, mistral, zhipu); the dead ones stay opt-in via AI_LLM_CHAIN.
 const LLM_ORDER = parseOrder(process.env.AI_LLM_CHAIN, 'groq,nvidia,mistral,zhipu')
 
-function llmChain() {
+const GEMINI_KEY = process.env.GEMINI_API_KEY || ''
+const GEMINI_LLM_MODEL = process.env.GEMINI_LLM_MODEL || 'gemini-3.5-flash-lite'
+const OPENAI_KEY = process.env.OPENAI_API_KEY || ''
+const OPENAI_LLM_MODEL = process.env.OPENAI_LLM_MODEL || 'gpt-6-luna'
+
+function llmChain(motor) {
   const byVendor = {
     groq: () => {
       if (!GROQ_API_KEY) return []
@@ -777,6 +834,18 @@ function llmChain() {
       url: 'https://open.bigmodel.cn/api/paas/v4/chat/completions',
       key: ZHIPU_KEY, model: ZHIPU_MODEL,
     }] : [],
+    // Google'ın OpenAI uyumlu ucu; ceza katsayıları gönderilmez, düşünme en az düzeydedir.
+    gemini: () => GEMINI_KEY ? [{
+      name: `gemini:${GEMINI_LLM_MODEL}`,
+      url: 'https://generativelanguage.googleapis.com/v1beta/openai/chat/completions',
+      key: GEMINI_KEY, model: GEMINI_LLM_MODEL, reasoningEffort: 'minimal', cezasiz: true,
+    }] : [],
+    // gpt-6-luna Chat Completions'ta araç çağrısını yalnız reasoning_effort=none ile destekler.
+    openai: () => OPENAI_KEY ? [{
+      name: `openai:${OPENAI_LLM_MODEL}`,
+      url: 'https://api.openai.com/v1/chat/completions',
+      key: OPENAI_KEY, model: OPENAI_LLM_MODEL, reasoningEffort: 'none', cezasiz: true, yeniSinir: true,
+    }] : [],
     nvidia: () => NVIDIA_KEY
       ? [NVIDIA_LLM_MODEL, NVIDIA_LLM_FALLBACK].filter((m, i, a) => m && a.indexOf(m) === i).map(m => ({
           name: `nvidia:${m}`,
@@ -786,7 +855,7 @@ function llmChain() {
         }))
       : [],
   }
-  return LLM_ORDER.flatMap(v => (byVendor[v] ? byVendor[v]() : []))
+  return oneAl(LLM_ORDER, motor?.beyin).flatMap(v => (byVendor[v] ? byVendor[v]() : []))
 }
 
 /**
@@ -837,11 +906,13 @@ async function streamOnce(ep, messages, onSentence, shouldStop, opts) {
       // The penalties are what actually break the loop — temperature alone
       // just adds noise, and too much of it invites invented facts.
       temperature: opts.temperature ?? 0.65,
-      frequency_penalty: opts.frequencyPenalty ?? 0.5,   // stop reusing words
-      presence_penalty: opts.presencePenalty ?? 0.35,    // push toward new ground
+      ...(ep.cezasiz ? {} : {
+        frequency_penalty: opts.frequencyPenalty ?? 0.5,   // stop reusing words
+        presence_penalty: opts.presencePenalty ?? 0.35,    // push toward new ground
+      }),
       // Two spoken sentences is ~60 tokens; the old 220 left room to ramble
       // into the 4-5 sentence answers heard on the test call.
-      max_tokens: opts.maxTokens ?? 160,
+      [ep.yeniSinir ? 'max_completion_tokens' : 'max_tokens']: opts.maxTokens ?? 160,
       ...(ep.reasoningEffort ? { reasoning_effort: ep.reasoningEffort } : {}),
       ...(ep.extraBody || {}),
       stream: true,
@@ -922,7 +993,7 @@ async function streamOnce(ep, messages, onSentence, shouldStop, opts) {
  * degrades to the smaller model instead of killing the turn.
  */
 async function chatStream(messages, onSentence, shouldStop, opts = {}) {
-  const chain = llmChain()
+  const chain = llmChain(opts.motor)
   if (!chain.length) throw new Error('no LLM provider configured')
   let spoken = false
   let lastErr = null
@@ -986,11 +1057,17 @@ function providerStatus() {
     stt: { order: STT_ORDER, active: on(STT_ORDER, STT_IMPL) },
     tts: { order: TTS_ORDER, active: on(TTS_ORDER, TTS_IMPL) },
     llm: llmChain().map(e => e.name),
+    // Panelde seçilebilen motorların anahtarı tanımlı mı (değer asla yazılmaz).
+    secilebilir: {
+      beyin: BEYINLER.filter(b => llmChain({ beyin: b })[0]?.name.startsWith(`${b}:`)),
+      kulak: on(KULAKLAR, STT_IMPL),
+      ses: on(SESLER, TTS_IMPL),
+    },
   }
 }
 
 module.exports = {
   transcribe, synthesize, chatStream, chatJson, emitSentences, piperOkunus, googleTtsReady,
-  buildVocabulary, providerStatus, isHallucinatedTranscript,
+  llmChain, buildVocabulary, providerStatus, isHallucinatedTranscript,
   GROQ_LLM_FALLBACK, GROQ_LLM_MODEL,
 }
